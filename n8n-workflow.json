@@ -1,0 +1,160 @@
+{
+  "name": "AI Candidate Screener",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "screen-candidates",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "node-1",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json;\n\nlet jobDescription, resumes;\n\nif (raw.body && (raw.body.jobDescription || raw.body.resumes)) {\n  jobDescription = raw.body.jobDescription;\n  resumes = raw.body.resumes;\n} else if (raw.jobDescription || raw.resumes) {\n  jobDescription = raw.jobDescription;\n  resumes = raw.resumes;\n} else {\n  throw new Error('Could not find data. Keys: ' + Object.keys(raw).join(', '));\n}\n\nif (!jobDescription || !jobDescription.trim()) throw new Error('jobDescription is empty');\nif (!resumes || !Array.isArray(resumes) || resumes.length === 0) throw new Error('resumes must be a non-empty array');\n\nconst cleanedResumes = resumes.filter(r => typeof r === 'string' && r.trim()).slice(0, 10);\nif (cleanedResumes.length === 0) throw new Error('All resumes were empty');\n\nconst resumeBlock = cleanedResumes.map((r, i) => `=== RESUME ${i + 1} ===\\n${r.trim()}`).join('\\n\\n');\n\nconst prompt = `You are an expert recruitment assistant. Screen these resumes against the job description.\n\nJOB DESCRIPTION:\n${jobDescription.trim()}\n\nRESUMES:\n${resumeBlock}\n\nReturn ONLY a raw JSON array, no markdown, no code fences, no explanation. One object per resume:\n[\n  {\n    \"rank\": 1,\n    \"name\": \"Full name from resume, or Resume 1 if not found\",\n    \"score\": 87,\n    \"verdict\": \"One sentence summary of fit\",\n    \"strengths\": [\"strength 1\", \"strength 2\"],\n    \"gaps\": [\"gap 1\"],\n    \"recommendation\": \"Shortlist\"\n  }\n]\nrecommendation must be exactly one of: Shortlist, Consider, Reject\nReturn ${cleanedResumes.length} objects ranked 1 (best) to ${cleanedResumes.length} (worst).`;\n\n// Build the full Groq request body here so the HTTP node needs zero expressions\nconst groqBody = JSON.stringify({\n  model: 'llama-3.1-8b-instant',\n  messages: [\n    { role: 'system', content: 'You only respond with valid raw JSON arrays. No markdown, no code fences, no preamble.' },\n    { role: 'user', content: prompt }\n  ],\n  temperature: 0.1,\n  max_tokens: 2000\n});\n\nreturn [{ json: { groqBody, resumeCount: cleanedResumes.length } }];"
+      },
+      "id": "node-2",
+      "name": "Parse Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer PASTE_YOUR_GROQ_KEY_HERE"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "string",
+        "body": "={{ $json.groqBody }}",
+        "options": {}
+      },
+      "id": "node-3",
+      "name": "Call Groq API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const response = $input.first().json;\n\nif (!response.choices || !response.choices[0]) {\n  throw new Error('Unexpected Groq response: ' + JSON.stringify(response).slice(0, 300));\n}\n\nconst rawText = response.choices[0].message.content;\nconst stripped = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();\nconst arrStart = stripped.indexOf('[');\nconst arrEnd = stripped.lastIndexOf(']');\n\nif (arrStart === -1 || arrEnd === -1) {\n  throw new Error('Groq did not return a JSON array. Got: ' + stripped.slice(0, 300));\n}\n\nlet parsed;\ntry {\n  parsed = JSON.parse(stripped.slice(arrStart, arrEnd + 1));\n} catch(e) {\n  throw new Error('JSON parse failed: ' + e.message + ' | Raw: ' + stripped.slice(0, 300));\n}\n\nconst results = parsed.map((r, i) => ({\n  rank:           typeof r.rank === 'number' ? r.rank : i + 1,\n  name:           r.name || 'Candidate ' + (i + 1),\n  score:          typeof r.score === 'number' ? Math.min(100, Math.max(0, r.score)) : 50,\n  verdict:        r.verdict || '',\n  strengths:      Array.isArray(r.strengths) ? r.strengths : [],\n  gaps:           Array.isArray(r.gaps) ? r.gaps : [],\n  recommendation: r.recommendation || 'Consider',\n})).sort((a, b) => a.rank - b.rank);\n\nreturn [{ json: { results, count: results.length, screened_at: new Date().toISOString() } }];"
+      },
+      "id": "node-4",
+      "name": "Parse Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "firstIncomingItem",
+        "options": {
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Access-Control-Allow-Origin",
+                "value": "*"
+              }
+            ]
+          }
+        }
+      },
+      "id": "node-5",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Parse Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Request": {
+      "main": [
+        [
+          {
+            "node": "Call Groq API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Groq API": {
+      "main": [
+        [
+          {
+            "node": "Parse Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "_setup": {
+    "1": "Import this JSON into n8n: Workflows > Import from file",
+    "2": "Open the 'Call Groq API' node",
+    "3": "In the Headers section find the Authorization header",
+    "4": "Replace PASTE_YOUR_GROQ_KEY_HERE with your key \u2014 keep the word Bearer before it",
+    "5": "Save > Activate the workflow (top-right toggle)",
+    "6": "Webhook node > Production URL > copy it > paste into the React app"
+  }
+}
